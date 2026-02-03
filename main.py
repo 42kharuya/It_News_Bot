@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Iterable
-
-import feedparser
-import requests
-
 
 JST = timezone(timedelta(hours=9))
 
@@ -22,6 +21,8 @@ class Config:
 	hours_window: int
 	state_path: Path
 	dry_run: bool
+	include_summary: bool
+	summary_chars: int
 
 
 def _env_int(name: str, default: int, *, min_value: int = 1, max_value: int | None = None) -> int:
@@ -52,6 +53,8 @@ def load_config() -> Config:
 	max_items = _env_int("MAX_ITEMS", 5, min_value=1, max_value=20)
 	hours_window = _env_int("HOURS_WINDOW", 4, min_value=1, max_value=24)
 	state_path = Path(os.getenv("STATE_PATH", ".state/itmedia_state.json")).expanduser()
+	include_summary = os.getenv("INCLUDE_SUMMARY", "1").strip().lower() in {"1", "true", "yes", "y"}
+	summary_chars = _env_int("SUMMARY_CHARS", 140, min_value=40, max_value=500)
 	return Config(
 		discord_webhook_url=webhook,
 		rss_url=rss_url,
@@ -59,7 +62,53 @@ def load_config() -> Config:
 		hours_window=hours_window,
 		state_path=state_path,
 		dry_run=dry_run,
+		include_summary=include_summary,
+		summary_chars=summary_chars,
 	)
+
+
+class _HTMLTextExtractor(HTMLParser):
+	def __init__(self) -> None:
+		super().__init__()
+		self._parts: list[str] = []
+
+	def handle_data(self, data: str) -> None:
+		if data:
+			self._parts.append(data)
+
+	def text(self) -> str:
+		return "".join(self._parts)
+
+
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_html(value: str) -> str:
+	extractor = _HTMLTextExtractor()
+	extractor.feed(value)
+	extractor.close()
+	return extractor.text()
+
+
+def _normalize_text(value: str) -> str:
+	value = unescape(value)
+	value = _WS_RE.sub(" ", value).strip()
+	return value
+
+
+def _truncate(value: str, max_chars: int) -> str:
+	if len(value) <= max_chars:
+		return value
+	if max_chars <= 1:
+		return value[:max_chars]
+	return value[: max_chars - 1].rstrip() + "…"
+
+
+def _entry_summary(entry: dict) -> str:
+	raw = (entry.get("summary") or entry.get("description") or "").strip()
+	if not raw:
+		return ""
+	return _normalize_text(_strip_html(raw))
 
 
 def _parse_rss_datetime(entry: dict) -> datetime | None:
@@ -109,6 +158,8 @@ def _dt_to_iso(dt: datetime) -> str:
 
 
 def fetch_entries(rss_url: str) -> tuple[str, list[dict]]:
+	import feedparser
+
 	parsed = feedparser.parse(rss_url)
 	if getattr(parsed, "bozo", False):
 		# bozo_exception might exist; keep message concise.
@@ -174,7 +225,14 @@ def _chunk_messages(lines: list[str], *, max_chars: int = 1900) -> list[str]:
 	return chunks
 
 
-def build_discord_messages(feed_title: str, entries: list[dict], *, now: datetime) -> list[str]:
+def build_discord_messages(
+	feed_title: str,
+	entries: list[dict],
+	*,
+	now: datetime,
+	include_summary: bool,
+	summary_chars: int,
+) -> list[str]:
 	header = f"[ITmedia] {feed_title} / {now.astimezone(JST):%Y-%m-%d %H:%M} JST"
 
 	lines: list[str] = [header]
@@ -185,10 +243,16 @@ def build_discord_messages(feed_title: str, entries: list[dict], *, now: datetim
 		published_jst = published.astimezone(JST) if published else None
 		published_str = f"{published_jst:%Y-%m-%d %H:%M} JST" if published_jst else ""
 
+		summary = ""
+		if include_summary:
+			summary = _truncate(_entry_summary(entry), summary_chars)
+
 		# Discord message readability: 1 item = 3 lines
 		lines.append(f"- {title}")
 		if link:
 			lines.append(f"  {link}")
+		if summary:
+			lines.append(f"  要約: {summary}")
 		if published_str:
 			lines.append(f"  {published_str}")
 
@@ -201,6 +265,8 @@ def build_discord_messages(feed_title: str, entries: list[dict], *, now: datetim
 
 
 def post_to_discord(webhook_url: str, content: str) -> None:
+	import requests
+
 	# Basic webhook post. If Discord returns error, fail the run.
 	resp = requests.post(webhook_url, json={"content": content}, timeout=30)
 	if resp.status_code >= 400:
@@ -235,7 +301,13 @@ def main() -> int:
 	if len(new_entries) > config.max_items:
 		new_entries = new_entries[-config.max_items :]
 
-	messages = build_discord_messages(feed_title, new_entries, now=now)
+	messages = build_discord_messages(
+		feed_title,
+		new_entries,
+		now=now,
+		include_summary=config.include_summary,
+		summary_chars=config.summary_chars,
+	)
 	if not messages:
 		print("No messages to send")
 		return 0
