@@ -1,0 +1,42 @@
+name: ITmedia -> Discord
+
+on:
+  schedule:
+    - cron: '0 */3 * * *' # every 3 hours
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Restore state cache
+        uses: actions/cache@v4
+        with:
+          path: .state
+          key: itmedia-state-${{ github.run_number }}
+          restore-keys: |
+            itmedia-state-
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run notifier
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          # Optional overrides:
+          # ITMEDIA_RSS_URL: https://rss.itmedia.co.jp/rss/2.0/news_bursts.xml
+          # MAX_ITEMS: '5'
+          # HOURS_WINDOW: '4'
+          STATE_PATH: .state/itmedia_state.json
+        run: python main.py
